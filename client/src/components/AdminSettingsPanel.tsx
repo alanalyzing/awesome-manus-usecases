@@ -2,6 +2,7 @@ import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
+import { SubmissionSecurityPanel } from "@/components/SubmissionSecurityPanel";
 import { Settings, Bell, CheckCircle2, XCircle, Loader2, Send, ExternalLink, MessageSquare } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
@@ -141,6 +142,8 @@ export function AdminSettingsPanel() {
           </div>
         )}
       </div>
+
+      <SubmissionSecurityPanel />
 
       {/* General Info */}
       <div className="bg-card rounded-xl border p-6 space-y-4">

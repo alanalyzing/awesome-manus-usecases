@@ -249,3 +249,18 @@ export const useCaseTranslations = mysqlTable("use_case_translations", {
 
 export type UseCaseTranslation = typeof useCaseTranslations.$inferSelect;
 export type InsertUseCaseTranslation = typeof useCaseTranslations.$inferInsert;
+
+// ─── Submission Abuse Controls ──────────────────────────────────────
+export const submissionBlocks = mysqlTable("submission_blocks", {
+  id: int("id").autoincrement().primaryKey(),
+  kind: mysqlEnum("kind", ["email", "user"]).notNull(),
+  value: varchar("value", { length: 320 }).notNull(),
+  reason: text("reason"),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+}, table => [uniqueIndex("submission_block_identity").on(table.kind, table.value)]);
+
+export const submissionRequestLimits = mysqlTable("submission_request_limits", {
+  key: varchar("key", { length: 128 }).primaryKey(),
+  count: int("count").default(0).notNull(),
+  resetAt: bigint("resetAt", { mode: "number" }).notNull(),
+});

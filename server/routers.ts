@@ -79,12 +79,24 @@ import {
   deleteUseCase,
   checkDuplicateSessionUrl,
   checkDuplicateDeliverableUrl,
+  assertSubmissionAccountAllowed,
+  consumeSubmissionRequestQuota,
+  listSubmissionBlocks,
+  blockSubmissionIdentity,
+  unblockSubmissionIdentity,
 } from "./db";
 import { useCases, users, categories, useCaseCategories, screenshots } from "../drizzle/schema";
 import { eq, inArray } from "drizzle-orm";
 import { notifySlackStatusChange } from "./slack";
 import { backfillBlurhashes, generateAndStoreBlurhash } from "./blurhash";
 import { translateUseCase, getTranslation, getAllTranslations, getBulkTranslations } from "./translate";
+import { submissionContentSchema, trapSchema, httpUrlSchema, replayUrlSchema, assertValidScreenshot } from "./submissionSecurity";
+import { fetchPublicSubmissionPage } from "./safeSubmissionFetch";
+
+const submissionProcedure = protectedProcedure.use(async ({ ctx, next }) => {
+  await assertSubmissionAccountAllowed(ctx.user);
+  return next();
+});
 
 /** Derive a stable visitor key from IP + User-Agent for anonymous upvote dedup */
 function getVisitorKey(req: { ip?: string; headers: Record<string, string | string[] | undefined> }): string {
@@ -189,18 +201,14 @@ export const appRouter = router({
       }),
 
     // ─── Submit (Protected) ──────────────────────────────────────
-    submit: protectedProcedure
-      .input(z.object({
-        title: z.string().min(1).max(200),
-        description: z.string().min(1).max(5000),
-        sessionReplayUrl: z.string().url().optional().or(z.literal("")),
-        deliverableUrl: z.string().url().optional().or(z.literal("")),
-        language: z.string().default("en"),
-        consentToContact: z.boolean().default(false),
-        categoryIds: z.array(z.number()).min(1),
+    submit: submissionProcedure
+      .input(submissionContentSchema.extend({
+        website: trapSchema,
+        rightsAgreed: z.boolean().optional().refine(value => value === true, "Please confirm your submission rights."),
+        categoryIds: z.array(z.number().int().positive()).min(1).max(30),
         screenshotUrls: z.array(z.object({
-          url: z.string(),
-          fileKey: z.string(),
+          url: httpUrlSchema,
+          fileKey: z.string().max(512),
         })).min(1).max(5),
       }))
       .mutation(async ({ input, ctx }) => {
@@ -230,20 +238,19 @@ export const appRouter = router({
       }),
 
     // ─── Upload Screenshot (Protected) ───────────────────────────
-    uploadScreenshot: protectedProcedure
+    uploadScreenshot: submissionProcedure
       .input(z.object({
-        fileName: z.string(),
-        fileBase64: z.string(),
+        fileName: z.string().max(255),
+        fileBase64: z.string().min(1).max(6990508),
         contentType: z.string().refine(
           ct => ["image/png", "image/jpeg", "image/webp", "image/gif"].includes(ct),
           "Only PNG, JPG, WebP, and GIF files are allowed"
         ),
       }))
       .mutation(async ({ input, ctx }) => {
+        await consumeSubmissionRequestQuota(`upload:${ctx.user.id}`, [{ max: 20, windowMs: 3600000 }]);
         const buffer = Buffer.from(input.fileBase64, "base64");
-        if (buffer.length > 5 * 1024 * 1024) {
-          throw new Error("File size exceeds 5MB limit");
-        }
+        await assertValidScreenshot(buffer, input.contentType);
         const ext = input.contentType.split("/")[1] === "jpeg" ? "jpg" : input.contentType.split("/")[1];
         const fileKey = `use-cases/${ctx.user.id}/${nanoid()}.${ext}`;
         const { url } = await storagePut(fileKey, buffer, input.contentType);
@@ -273,24 +280,17 @@ export const appRouter = router({
       }),
 
     // ─── AI Summarize (for submission form) ────────────────────────
-    aiSummarize: protectedProcedure
+    aiSummarize: submissionProcedure
       .input(z.object({
-        sessionReplayUrl: z.string().url(),
-        deliverableUrl: z.string().optional(),
+        sessionReplayUrl: replayUrlSchema,
+        deliverableUrl: httpUrlSchema.optional().or(z.literal("")),
       }))
-      .mutation(async ({ input }) => {
+      .mutation(async ({ input, ctx }) => {
+        await consumeSubmissionRequestQuota(`summary:${ctx.user.id}`, [{ max: 10, windowMs: 3600000 }]);
         // Fetch content from the provided URLs
         const fetchPageContent = async (url: string): Promise<{ title: string; text: string }> => {
           try {
-            const controller = new AbortController();
-            const timeout = setTimeout(() => controller.abort(), 10000);
-            const res = await fetch(url, {
-              signal: controller.signal,
-              headers: { "User-Agent": "Mozilla/5.0 (compatible; ManusBot/1.0)" },
-            });
-            clearTimeout(timeout);
-            if (!res.ok) return { title: "", text: "" };
-            const html = await res.text();
+            const html = await fetchPublicSubmissionPage(url);
             // Extract <title>
             const titleMatch = html.match(/<title[^>]*>([^<]*)<\/title>/i);
             const pageTitle = titleMatch ? titleMatch[1].trim() : "";
@@ -736,6 +736,24 @@ Based on this information, generate a title and description for this use case.`;
       }),
 
     // ─── Admin Management ──────────────────────────────────────────
+    submissionBlocks: adminProcedure.query(() => listSubmissionBlocks()),
+
+    blockSubmitter: adminProcedure
+      .input(z.object({ email: z.string().trim().email().max(320).optional(), userId: z.number().int().positive().optional(), reason: z.string().trim().max(500).optional() }).refine(data => !!data.email || !!data.userId, "Provide an email or user ID."))
+      .mutation(async ({ input, ctx }) => {
+        await blockSubmissionIdentity(input);
+        await logAdminAction({ adminId: ctx.user.id, action: "block_submitter", targetType: "user", targetId: input.userId || 0, details: JSON.stringify(input) });
+        return { success: true };
+      }),
+
+    unblockSubmitter: adminProcedure
+      .input(z.object({ id: z.number().int().positive() }))
+      .mutation(async ({ input, ctx }) => {
+        await unblockSubmissionIdentity(input.id);
+        await logAdminAction({ adminId: ctx.user.id, action: "unblock_submitter", targetType: "submission_block", targetId: input.id });
+        return { success: true };
+      }),
+
     listUsers: adminProcedure.query(async () => {
       return getAllUsers();
     }),

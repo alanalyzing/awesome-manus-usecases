@@ -42,6 +42,31 @@ const MAX_FILES = 5;
 const MAX_FILE_SIZE = 5 * 1024 * 1024;
 const ALLOWED_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 
+function isValidReplayUrl(value: string): boolean {
+  try {
+    const trimmed = value.trim();
+    if (/[\u0000-\u0020\u007f\\]/.test(trimmed) || trimmed.split(/[/?#]/)[2]?.includes("@")) return false;
+    const url = new URL(trimmed);
+    if (url.protocol !== "https:" || url.username || url.password) return false;
+    if (url.hostname === "manus.space" || url.hostname.endsWith(".manus.space")) return true;
+    if (url.hostname !== "manus.im" || !url.pathname.startsWith("/share/")) return false;
+    const shareId = decodeURIComponent(url.pathname.split("/")[2] ?? "");
+    return shareId.trim().length > 0 && !/[\/\\]/.test(shareId);
+  } catch {
+    return false;
+  }
+}
+
+function getSecurityErrorKey(error: unknown) {
+  const code = (error as { data?: { code?: string } } | null)?.data?.code;
+  switch (code) {
+    case "FORBIDDEN": return "submit.blocked";
+    case "TOO_MANY_REQUESTS": return "submit.rateLimited";
+    case "CONFLICT": return "submit.duplicateBlocked";
+    default: return undefined;
+  }
+}
+
 type UploadedFile = {
   url: string;
   fileKey: string;
@@ -104,9 +129,10 @@ export default function SubmitPage() {
   const [description, setDescription] = useState("");
   const [sessionReplayUrl, setSessionReplayUrl] = useState("");
   const [deliverableUrl, setDeliverableUrl] = useState("");
-  const [language, setLanguage] = useState("en");
+  const [language, setLanguage] = useState<Locale>("en");
   const [consent, setConsent] = useState(false);
   const [rightsAgreed, setRightsAgreed] = useState(false);
+  const [website, setWebsite] = useState("");
   const [selectedJobFunctions, setSelectedJobFunctions] = useState<number[]>([]);
   const [selectedFeatures, setSelectedFeatures] = useState<number[]>([]);
   const [uploadedFiles, setUploadedFiles] = useState<UploadedFile[]>([]);
@@ -121,11 +147,13 @@ export default function SubmitPage() {
   const submitMutation = trpc.useCases.submit.useMutation();
   const aiSummarizeMutation = trpc.useCases.aiSummarize.useMutation();
 
+  const getErrorMessage = useCallback((error: unknown, fallback: string) => {
+    const key = getSecurityErrorKey(error);
+    return key ? t(key) : fallback;
+  }, [t]);
+
   // Duplicate URL detection - debounced via stable input
-  const isValidManusUrl = useMemo(() => {
-    const url = sessionReplayUrl.trim();
-    return url.length > 10 && (url.includes("manus.space") || url.includes("manus.im/share/"));
-  }, [sessionReplayUrl]);
+  const isValidManusUrl = useMemo(() => isValidReplayUrl(sessionReplayUrl), [sessionReplayUrl]);
 
   const duplicateCheck = trpc.useCases.checkDuplicateUrl.useQuery(
     { sessionReplayUrl: sessionReplayUrl.trim() },
@@ -159,7 +187,7 @@ export default function SubmitPage() {
       { url, fileKey: "", name: url.split("/").pop() || "screenshot", preview: url },
     ]);
     setScreenshotUrl("");
-  }, [screenshotUrl, uploadedFiles]);
+  }, [screenshotUrl, uploadedFiles, t]);
 
   const handlePasteImage = useCallback(
     async (e: React.ClipboardEvent) => {
@@ -195,12 +223,12 @@ export default function SubmitPage() {
         ]);
         toast.success(t("submit.imagePasted"));
       } catch (err: any) {
-        toast.error(t("submit.pasteError"));
+        toast.error(getErrorMessage(err, t("submit.pasteError")));
       } finally {
         setUploading(false);
       }
     },
-    [uploadedFiles, uploadMutation]
+    [uploadedFiles, uploadMutation, getErrorMessage, t]
   );
 
   const handleFileSelect = useCallback(
@@ -239,13 +267,13 @@ export default function SubmitPage() {
             },
           ]);
         } catch (err: any) {
-          toast.error(`Failed to upload ${file.name}: ${err.message}`);
+          toast.error(getErrorMessage(err, `Failed to upload ${file.name}: ${err.message}`));
         }
         setUploading(false);
       }
       if (fileInputRef.current) fileInputRef.current.value = "";
     },
-    [uploadedFiles, uploadMutation]
+    [uploadedFiles, uploadMutation, getErrorMessage, t]
   );
 
   const removeFile = useCallback((index: number) => {
@@ -255,6 +283,11 @@ export default function SubmitPage() {
   const handleSubmit = useCallback(
     async (e: React.FormEvent) => {
       e.preventDefault();
+      if (submitting) return;
+      if (!rightsAgreed) {
+        toast.error(t("submit.rightsRequired"));
+        return;
+      }
       if (!title.trim() || !description.trim()) {
         toast.error(t("submit.titleRequired"));
         return;
@@ -272,7 +305,7 @@ export default function SubmitPage() {
         return;
       }
       const trimmedUrl = sessionReplayUrl.trim();
-      if (!trimmedUrl.includes("manus.space") && !trimmedUrl.includes("manus.im/share/")) {
+      if (!isValidReplayUrl(trimmedUrl)) {
         toast.error(
           t("submit.replayUrlHint"),
           { duration: 8000 }
@@ -285,20 +318,22 @@ export default function SubmitPage() {
         await submitMutation.mutateAsync({
           title: title.trim(),
           description: description.trim(),
-          sessionReplayUrl: sessionReplayUrl.trim() || undefined,
+          sessionReplayUrl: trimmedUrl,
           deliverableUrl: deliverableUrl.trim() || undefined,
           language,
           consentToContact: consent,
+          rightsAgreed,
+          website,
           categoryIds: [...selectedJobFunctions, ...selectedFeatures],
           screenshotUrls: uploadedFiles.map((f) => ({ url: f.url, fileKey: f.fileKey })),
         });
         navigate("/submit/success");
       } catch (err: any) {
-        toast.error(err.message || t("submit.submitFailed"));
+        toast.error(getErrorMessage(err, err.message || t("submit.submitFailed")));
       }
       setSubmitting(false);
     },
-    [title, description, sessionReplayUrl, deliverableUrl, language, consent, selectedJobFunctions, selectedFeatures, uploadedFiles, submitMutation, navigate]
+    [title, description, sessionReplayUrl, deliverableUrl, language, consent, rightsAgreed, website, selectedJobFunctions, selectedFeatures, uploadedFiles, submitMutation, navigate, submitting, getErrorMessage, t]
   );
 
   if (loading) {
@@ -347,6 +382,16 @@ export default function SubmitPage() {
         <SubmissionGuidelines />
 
         <form onSubmit={handleSubmit} className="space-y-6">
+          <div aria-hidden="true" className="absolute -left-[10000px] h-px w-px overflow-hidden">
+            <input
+              type="text"
+              name="website"
+              value={website}
+              onChange={(e) => setWebsite(e.target.value)}
+              tabIndex={-1}
+              autoComplete="off"
+            />
+          </div>
           {/* Session Replay URL - FIRST */}
           <div className="space-y-2">
             <Label htmlFor="sessionReplay">
@@ -358,10 +403,11 @@ export default function SubmitPage() {
               type="url"
               value={sessionReplayUrl}
               onChange={(e) => setSessionReplayUrl(e.target.value)}
-              placeholder="https://manus.im/share/... or any manus.space URL"
-              className={`bg-card ${sessionReplayUrl.trim() && !sessionReplayUrl.trim().includes("manus.space") && !sessionReplayUrl.trim().includes("manus.im/share/") ? "border-destructive focus-visible:ring-destructive" : ""}`}
+              required
+              placeholder="https://manus.im/share/..."
+              className={`bg-card ${sessionReplayUrl.trim() && !isValidManusUrl ? "border-destructive focus-visible:ring-destructive" : ""}`}
             />
-            {sessionReplayUrl.trim() && !sessionReplayUrl.trim().includes("manus.space") && !sessionReplayUrl.trim().includes("manus.im/share/") ? (
+            {sessionReplayUrl.trim() && !isValidManusUrl ? (
               <p className="text-xs text-destructive">{t("submit.replayUrlHint")}</p>
             ) : (
               <p className="text-xs text-muted-foreground">{t("submit.sessionReplayHint")}</p>
@@ -411,7 +457,7 @@ export default function SubmitPage() {
           </div>
 
           {/* AI Summarize Button */}
-          {(sessionReplayUrl.trim().includes("manus.space") || sessionReplayUrl.trim().includes("manus.im/share/")) && (
+          {isValidManusUrl && (
             <div className="rounded-lg border bg-card p-4">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
@@ -423,6 +469,10 @@ export default function SubmitPage() {
                   variant="outline"
                   size="sm"
                   onClick={async () => {
+                    if (!isValidReplayUrl(sessionReplayUrl)) {
+                      toast.error(t("submit.replayUrlHint"));
+                      return;
+                    }
                     setAiSummarizing(true);
                     try {
                       const result = await aiSummarizeMutation.mutateAsync({
@@ -433,12 +483,12 @@ export default function SubmitPage() {
                       if (result.description) setDescription(result.description);
                       toast.success(t("submit.aiSuccess"));
                     } catch (err: any) {
-                      toast.error(err.message || t("submit.aiError"));
+                      toast.error(getErrorMessage(err, err.message || t("submit.aiError")));
                     } finally {
                       setAiSummarizing(false);
                     }
                   }}
-                  disabled={aiSummarizing}
+                  disabled={aiSummarizing || !isValidManusUrl}
                   className="gap-1.5"
                 >
                   {aiSummarizing ? (
@@ -617,7 +667,7 @@ export default function SubmitPage() {
           {/* Language */}
           <div className="space-y-2">
             <Label>{t("submit.language")}</Label>
-            <Select value={language} onValueChange={setLanguage}>
+            <Select value={language} onValueChange={(value) => setLanguage(value as Locale)}>
               <SelectTrigger className="w-[200px] bg-card">
                 <SelectValue />
               </SelectTrigger>
@@ -666,6 +716,7 @@ export default function SubmitPage() {
               t("submit.submitBtn")
             )}
           </Button>
+          <p className="text-xs text-muted-foreground text-center">{t("submit.rateLimitHint")}</p>
         </form>
       </div>
     </div>

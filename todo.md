@@ -433,3 +433,17 @@
 - [x] i18n: Translate AI chatbot error/rate-limit messages (all 5 languages)
 - [x] UI: Update Instagram link to https://www.instagram.com/manus/
 - [x] BUG FIX: Slack notification not sent on approval — root cause was expired SLACK_WEBHOOK_URL (404). Updated webhook URL, replaced dynamic import with static import, added error logging to all .catch() blocks
+
+## Submission Spam Protection (December 2026)
+- [x] Persist exact email block for lupinzzz@proton.me and account ID 154110001; preserve all 10 existing pending submissions and do not block the email provider.
+- [x] Enforce blocks before writes/costs for website submissions, screenshot uploads, AI summaries, and single/bulk API submissions.
+- [x] Add Admin Settings > Submission Security with email/account block management, admin-only procedures and audit logging.
+- [x] Serialize per-account creates with row-locking transactions; website limits 1/minute, 3/hour, 10/rolling 24 hours; API imports 20/hour and 100/rolling 24 hours.
+- [x] Persist request quotas for uploads (20/hour), AI summaries (10/hour), and every single/bulk API item (20/hour and 100/day per API key).
+- [x] Reject same-account normalized duplicate content or replay URLs from the last 30 days, including pending/rejected entries; insert records/categories/screenshots atomically.
+- [x] Add an invisible bot-trap field, server-enforced rights agreement, and localized security feedback in all five languages.
+- [x] Validate genuine HTTPS Manus replay host/path boundaries, public HTTP(S) deliverable/screenshot URLs, language/category bounds, upload bytes/pixels and actual image format.
+- [x] Harden AI preview fetching with public DNS validation, pinned connections, safe redirects, a 512 KiB response limit and a 10-second total deadline.
+- [x] Apply reviewed additive migration 0013_mature_chamber.sql and verify row-lock support on the database.
+- [x] Verify 412 passing Vitest tests across 22 files, clean TypeScript, successful production build, and preview HTTP 403 for the blocked identity.
+- [ ] Optional future enhancement: CAPTCHA/Turnstile if spam continues across newly created accounts; not configured in this update.

@@ -17,8 +17,11 @@ import {
   collections, Collection, InsertCollection,
   collectionUseCases, CollectionUseCase,
   featuredUseCase, FeaturedUseCase, InsertFeaturedUseCase,
+  submissionBlocks, submissionRequestLimits,
 } from "../drizzle/schema";
 import { ENV } from './_core/env';
+import { TRPCError } from "@trpc/server";
+import { assertNotBlockedSubmissionIdentity, normalizeSubmissionEmail, submissionContentSchema, submissionFingerprint } from "./submissionSecurity";
 
 let _db: ReturnType<typeof drizzle> | null = null;
 
@@ -692,40 +695,36 @@ export async function createUseCase(data: {
   submitterId: number;
   categoryIds: number[];
   screenshotData: { url: string; fileKey: string }[];
+  source?: "web" | "api";
 }): Promise<UseCase> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
-
-  const slug = generateSlug(data.title);
-
-  const result = await db.insert(useCases).values({
-    title: data.title,
-    slug,
-    description: data.description,
-    sessionReplayUrl: data.sessionReplayUrl || null,
-    deliverableUrl: data.deliverableUrl || null,
-    language: data.language,
-    consentToContact: data.consentToContact,
-    submitterId: data.submitterId,
-    status: "pending",
+  const content = submissionContentSchema.parse(data);
+  return db.transaction(async tx => {
+    // Serialize this account's creates to prevent parallel or batched quota bypass.
+    const [submitter] = await tx.select({ id: users.id, email: users.email }).from(users).where(eq(users.id, data.submitterId)).limit(1).for("update");
+    if (!submitter) throw new TRPCError({ code: "FORBIDDEN", message: "Invalid submission account." });
+    await assertSubmissionAccountAllowed(submitter);
+    const now = Date.now();
+    const recent = await tx.select({ title: useCases.title, description: useCases.description, sessionReplayUrl: useCases.sessionReplayUrl, createdAt: useCases.createdAt }).from(useCases).where(and(eq(useCases.submitterId, data.submitterId), gte(useCases.createdAt, new Date(now - 30 * 86400000)))).orderBy(desc(useCases.createdAt)).limit(3000);
+    const canonicalReplay = (url: string | null | undefined) => { if (!url) return ""; try { const u = new URL(url); return `${u.origin}${u.pathname.replace(/\/$/, "")}`; } catch { return url; } };
+    const fingerprint = submissionFingerprint(content.title, content.description);
+    if (recent.some(r => submissionFingerprint(r.title, r.description) === fingerprint || canonicalReplay(r.sessionReplayUrl) === canonicalReplay(content.sessionReplayUrl))) {
+      throw new TRPCError({ code: "CONFLICT", message: "You have already submitted this use case recently. Please wait for review." });
+    }
+    const api = data.source === "api";
+    if (recent.filter(r => r.createdAt.getTime() > now - 86400000).length >= (api ? 100 : 10) || recent.filter(r => r.createdAt.getTime() > now - 3600000).length >= (api ? 20 : 3) || (!api && recent.some(r => r.createdAt.getTime() > now - 60000))) {
+      throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: "Submission limit reached. Please try again later." });
+    }
+    const matchedCategories = await tx.select({ id: categories.id }).from(categories).where(inArray(categories.id, data.categoryIds));
+    if (!data.categoryIds.length || matchedCategories.length !== new Set(data.categoryIds).size) throw new TRPCError({ code: "BAD_REQUEST", message: "Please select valid categories." });
+    const result = await tx.insert(useCases).values({ title: content.title, slug: generateSlug(content.title), description: content.description, sessionReplayUrl: content.sessionReplayUrl, deliverableUrl: content.deliverableUrl || null, language: content.language, consentToContact: content.consentToContact, submitterId: data.submitterId, status: "pending" });
+    const insertId = result[0].insertId;
+    await tx.insert(useCaseCategories).values(Array.from(new Set(data.categoryIds)).map(categoryId => ({ useCaseId: insertId, categoryId })));
+    await tx.insert(screenshots).values(data.screenshotData.map((s, i) => ({ useCaseId: insertId, url: s.url, fileKey: s.fileKey, sortOrder: i })));
+    const [created] = await tx.select().from(useCases).where(eq(useCases.id, insertId)).limit(1);
+    return created;
   });
-
-  const insertId = result[0].insertId;
-
-  if (data.categoryIds.length > 0) {
-    await db.insert(useCaseCategories).values(
-      data.categoryIds.map(catId => ({ useCaseId: insertId, categoryId: catId }))
-    );
-  }
-
-  if (data.screenshotData.length > 0) {
-    await db.insert(screenshots).values(
-      data.screenshotData.map((s, i) => ({ useCaseId: insertId, url: s.url, fileKey: s.fileKey, sortOrder: i }))
-    );
-  }
-
-  const created = await db.select().from(useCases).where(eq(useCases.id, insertId)).limit(1);
-  return created[0];
 }
 
 // ─── Upvote Helpers (user-based, login required) ────────────────────
@@ -2136,4 +2135,67 @@ export async function getTopUseCaseScreenshot(): Promise<string | null> {
     console.warn("[OG] getTopUseCaseScreenshot error:", e);
     return null;
   }
+}
+
+// ─── Submission Security ─────────────────────────────────────────────
+export async function assertSubmissionAccountAllowed(identity: { id?: number; email?: string | null }) {
+  assertNotBlockedSubmissionIdentity(identity);
+  const db = await getDb();
+  if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Submission service unavailable. Please try again later." });
+  const email = normalizeSubmissionEmail(identity.email);
+  const conditions = [];
+  if (identity.id !== undefined) conditions.push(and(eq(submissionBlocks.kind, "user"), eq(submissionBlocks.value, String(identity.id))));
+  if (email) conditions.push(and(eq(submissionBlocks.kind, "email"), eq(submissionBlocks.value, email)));
+  if (conditions.length && (await db.select({ id: submissionBlocks.id }).from(submissionBlocks).where(or(...conditions)).limit(1)).length) {
+    throw new TRPCError({ code: "FORBIDDEN", message: "Submissions from this account are blocked." });
+  }
+}
+
+/** Rows are locked in a transaction: limits survive restarts and concurrent replicas. */
+export async function consumeSubmissionRequestQuota(key: string, limits: { max: number; windowMs: number }[]) {
+  const db = await getDb();
+  if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Submission service unavailable. Please try again later." });
+  const now = Date.now();
+  await db.transaction(async tx => {
+    for (const limit of limits) {
+      const scope = `${key}:${limit.windowMs}`;
+      await tx.insert(submissionRequestLimits).values({ key: scope, count: 0, resetAt: now + limit.windowMs }).onDuplicateKeyUpdate({ set: { key: scope } });
+      const [row] = await tx.select().from(submissionRequestLimits).where(eq(submissionRequestLimits.key, scope)).for("update");
+      const count = row.resetAt <= now ? 0 : row.count;
+      if (count >= limit.max) throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: "Too many requests. Please try again later." });
+      await tx.update(submissionRequestLimits).set({ count: count + 1, resetAt: row.resetAt <= now ? now + limit.windowMs : row.resetAt }).where(eq(submissionRequestLimits.key, scope));
+    }
+  });
+}
+
+export async function listSubmissionBlocks() {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  return db.select().from(submissionBlocks).orderBy(desc(submissionBlocks.createdAt));
+}
+
+export async function blockSubmissionIdentity(data: { email?: string; userId?: number; reason?: string }) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  const identities: { kind: "email" | "user"; value: string; reason: string | null }[] = [];
+  if (data.email) {
+    const email = normalizeSubmissionEmail(data.email);
+    identities.push({ kind: "email", value: email, reason: data.reason || null });
+    // Pin known account IDs too: changing an email cannot evade a block.
+    const accounts = await db.select({ id: users.id }).from(users).where(sql`LOWER(TRIM(${users.email})) = ${email}`);
+    accounts.forEach(u => identities.push({ kind: "user", value: String(u.id), reason: data.reason || null }));
+  }
+  if (data.userId) identities.push({ kind: "user", value: String(data.userId), reason: data.reason || null });
+  for (const identity of identities) await db.insert(submissionBlocks).values(identity).onDuplicateKeyUpdate({ set: { reason: identity.reason } });
+}
+
+export async function unblockSubmissionIdentity(id: number) {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  const [block] = await db.select().from(submissionBlocks).where(eq(submissionBlocks.id, id)).limit(1);
+  if (!block) throw new TRPCError({ code: "NOT_FOUND", message: "Block not found." });
+  if ((block.kind === "email" && block.value === "lupinzzz@proton.me") || (block.kind === "user" && block.value === "154110001")) {
+    throw new TRPCError({ code: "BAD_REQUEST", message: "This incident block is protected. Contact the site owner to remove it." });
+  }
+  await db.delete(submissionBlocks).where(eq(submissionBlocks.id, id));
 }
